@@ -7,7 +7,9 @@ import contextlib
 import fnmatch
 import hashlib
 import math
+import os
 import re
+import shutil
 import tempfile
 import zipfile
 from dataclasses import dataclass
@@ -19,6 +21,7 @@ import yaml
 from truffle.os.installer_pb2 import AppInstallRequest, APP_INSTALL_SOURCE_TYPE_FILE
 
 MAX_BUNDLE_BYTES = 200 * 1024 * 1024
+_CHUNK_BYTES = 1024 * 1024
 _EXCLUDED = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 
 
@@ -40,23 +43,59 @@ def _safe_member(name: str) -> bool:
     return bool(name) and not path.is_absolute() and ".." not in path.parts and "\\" not in name
 
 
+def _is_ignored_dir(rel_dir: str, patterns: list[str]) -> bool:
+    for p in patterns:
+        prefix = p.rstrip("/")
+        if rel_dir == prefix or rel_dir.startswith(prefix + "/"):
+            return True
+    return False
+
+
 def bundle_files(directory: Path):
     ignore = directory / ".truffleignore"
     patterns = [line.strip() for line in ignore.read_text().splitlines()
                 if line.strip() and not line.lstrip().startswith("#")] if ignore.exists() else []
-    for path in sorted(directory.rglob("*")):
-        rel = path.relative_to(directory).as_posix()
-        parts = PurePosixPath(rel).parts
-        if any(p in _EXCLUDED for p in parts):
-            continue
-        if path.name in {".env", ".DS_Store", ".truffleignore"} or path.name.startswith(".env.") or path.suffix == ".truffle":
-            continue
-        if any(fnmatch.fnmatchcase(rel, p) or rel.startswith(p.rstrip("/") + "/") for p in patterns):
-            continue
-        if path.is_symlink():
-            raise ValueError(f"Bundle symlinks are not supported: {rel}")
-        if path.is_file():
-            yield path, rel
+    collected: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        root_path = Path(dirpath)
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            entry = root_path / name
+            rel = entry.relative_to(directory).as_posix()
+            if name in _EXCLUDED or _is_ignored_dir(rel, patterns):
+                continue
+            if entry.is_symlink():
+                raise ValueError(f"Bundle symlinks are not supported: {rel}")
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+
+        for name in filenames:
+            entry = root_path / name
+            rel = entry.relative_to(directory).as_posix()
+            if name in {".env", ".DS_Store", ".truffleignore"} or name.startswith(".env.") or entry.suffix == ".truffle":
+                continue
+            if any(fnmatch.fnmatchcase(rel, p) or rel.startswith(p.rstrip("/") + "/") for p in patterns):
+                continue
+            if entry.is_symlink():
+                raise ValueError(f"Bundle symlinks are not supported: {rel}")
+            if entry.is_file():
+                collected.append((entry, rel))
+
+    collected.sort(key=lambda item: item[0])
+    yield from collected
+
+
+def _copy_and_hash(source: Path, dest: Path, *, max_bytes: int) -> str:
+    digest = hashlib.sha256()
+    written = 0
+    with source.open("rb") as src_fh, dest.open("wb") as dst_fh:
+        while chunk := src_fh.read(_CHUNK_BYTES):
+            written += len(chunk)
+            if written > max_bytes:
+                raise ValueError("Bundle exceeds the 200 MiB limit")
+            digest.update(chunk)
+            dst_fh.write(chunk)
+    return digest.hexdigest()
 
 
 @dataclass
@@ -78,20 +117,24 @@ def prepare_bundle(source: Path, *, exclude_paths=()):
             total = 0
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
                 for path, rel in bundle_files(source):
-                    if path.resolve() in excluded:
+                    if excluded and path.resolve() in excluded:
                         continue
-                    total += path.stat().st_size
+                    st = path.stat()
+                    total += st.st_size
                     if total > MAX_BUNDLE_BYTES:
                         raise ValueError("Bundle exceeds the 200 MiB limit")
                     info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
-                    info.external_attr = (path.stat().st_mode & 0xFFFF) << 16
+                    info.external_attr = (st.st_mode & 0xFFFF) << 16
                     info.compress_type = zipfile.ZIP_DEFLATED
-                    output.writestr(info, path.read_bytes())
+                    with path.open("rb") as src_fh, output.open(info, "w") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh, _CHUNK_BYTES)
+            with archive.open("rb") as fh:
+                sha256 = hashlib.file_digest(fh, "sha256").hexdigest()
         elif source.is_file():
             if source.stat().st_size > MAX_BUNDLE_BYTES:
                 raise ValueError("Bundle exceeds the 200 MiB limit")
             # Snapshot the supplied bundle so its hash and uploaded bytes agree.
-            archive.write_bytes(source.read_bytes())
+            sha256 = _copy_and_hash(source, archive, max_bytes=MAX_BUNDLE_BYTES)
             config = None
         else:
             raise ValueError(f"App directory or .truffle bundle not found: {source}")
@@ -104,7 +147,7 @@ def prepare_bundle(source: Path, *, exclude_paths=()):
             if len({item.filename for item in entries}) != len(entries):
                 raise ValueError("Bundle contains duplicate file paths")
             config = _manifest(contents.read("truffile.yaml").decode("utf-8"))
-        yield NativeBundle(archive, config, hashlib.sha256(archive.read_bytes()).hexdigest())
+        yield NativeBundle(archive, config, sha256)
 
 
 async def install_native(client, *, mode: str, handle_modal, progress=None,

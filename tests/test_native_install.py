@@ -441,3 +441,71 @@ def test_parser_allows_omitting_account_for_picker(monkeypatch, argv, attribute,
     args = command.call_args.args[0]
     assert args.connection is None
     assert getattr(args, attribute) == expected
+
+
+def test_bundle_files_prunes_excluded_and_ignored_dirs(tmp_path, monkeypatch):
+    import os
+    import truffile.deploy.native as native_mod
+
+    fixture(tmp_path)
+    (tmp_path / ".truffleignore").write_text("ignored_dir/\n")
+    (tmp_path / ".venv" / "nested").mkdir(parents=True)
+    (tmp_path / ".venv" / "nested" / "file.txt").write_text("skip")
+    (tmp_path / ".venv" / "nested" / "link").symlink_to(tmp_path / "app.py")
+    (tmp_path / "ignored_dir" / "sub").mkdir(parents=True)
+    (tmp_path / "ignored_dir" / "sub" / "secret.txt").write_text("skip")
+
+    visited_dirs = []
+    real_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited_dirs.append(dirpath)
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(native_mod.os, "walk", recording_walk)
+
+    rels = [rel for _path, rel in native_mod.bundle_files(tmp_path)]
+    assert rels == ["app.py", "truffile.yaml"]
+    assert not any(".venv" in d or "ignored_dir" in d for d in visited_dirs)
+
+
+def test_bundle_rejects_symlink_directory(tmp_path):
+    fixture(tmp_path)
+    target_dir = tmp_path / "real_dir"
+    target_dir.mkdir()
+    (target_dir / "item.txt").write_text("ok")
+    (tmp_path / "linked_dir").symlink_to(target_dir)
+
+    with pytest.raises(ValueError, match="symlink"):
+        with prepare_bundle(tmp_path):
+            pass
+
+
+def test_bundle_streaming_matches_sha256_and_enforces_limit(tmp_path, monkeypatch):
+    import hashlib
+    import truffile.deploy.native as native_mod
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    fixture(app_dir)
+    payload_file = app_dir / "blob.bin"
+    payload_file.write_bytes(b"0123456789abcdef" * 200)
+
+    monkeypatch.setattr(native_mod, "_CHUNK_BYTES", 1024)
+    prebuilt = tmp_path / "prebuilt.truffle"
+
+    with prepare_bundle(app_dir) as dir_bundle:
+        assert dir_bundle.sha256 == hashlib.sha256(dir_bundle.path.read_bytes()).hexdigest()
+        prebuilt.write_bytes(dir_bundle.path.read_bytes())
+
+    with prepare_bundle(prebuilt) as file_bundle:
+        assert file_bundle.sha256 == hashlib.sha256(prebuilt.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(native_mod, "MAX_BUNDLE_BYTES", 2048)
+    with pytest.raises(ValueError, match="200 MiB limit"):
+        with prepare_bundle(app_dir):
+            pass
+    with pytest.raises(ValueError, match="200 MiB limit"):
+        with prepare_bundle(prebuilt):
+            pass
